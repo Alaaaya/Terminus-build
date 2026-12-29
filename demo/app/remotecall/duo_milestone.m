@@ -15019,7 +15019,7 @@ BOOL krw_duo_dock_motion(NSString *motion, double duration, double amplitude,
             exceptionPort, pending, pendingActive, targetProc, msgSend,
             heldMotion, duration, amplitude, bodyLogger, bodyError);
     };
-    return RCRunDuoRemoteCall(NO, @"SpringBoard", -1, body, nil, NULL, logger,
+    return RCRunDuoRemoteCall(NO, "SpringBoard", -1, body, nil, NULL, logger,
                               error);
 }
 
