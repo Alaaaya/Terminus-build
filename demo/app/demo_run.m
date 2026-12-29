@@ -75,6 +75,29 @@ static BOOL RunDuo(void (^report)(DemoPhase))
     BOOL injectionPassed = NO;
     NSError *injectionFailure = nil;
     if (attached && !krw_duo_worker_io_quarantined()) {
+        NSString *runMode = [[NSUserDefaults standardUserDefaults]
+            stringForKey:@"runMode"] ?: @"inject";
+        if ([runMode isEqualToString:@"dock"]) {
+            NSString *dockMotion = [[NSUserDefaults standardUserDefaults]
+                stringForKey:@"dockMotionType"] ?: @"bob";
+            double dockDuration = [[NSUserDefaults standardUserDefaults]
+                doubleForKey:@"dockDuration"];
+            double dockAmplitude = [[NSUserDefaults standardUserDefaults]
+                doubleForKey:@"dockAmplitude"];
+            if (dockDuration <= 0) dockDuration = 0.9;
+            if (dockAmplitude <= 0) dockAmplitude = 8.0;
+            NSError *dockError = nil;
+            BOOL dockOK = krw_duo_dock_motion(dockMotion, dockDuration,
+                dockAmplitude, ^(NSString *line) { DemoLogLine(line); },
+                &dockError);
+            DemoLogLine([NSString stringWithFormat:
+                @"DockMotion type=%@ duration=%.2f amplitude=%.2f pass=%d error=%@",
+                dockMotion, dockDuration, dockAmplitude, dockOK,
+                dockError.localizedDescription ?: @"none"]);
+            injectionPassed = dockOK;
+            if (!dockOK) injectionFailure = dockError;
+            goto dockFinished;
+        }
         NSString *payloadPath = [NSBundle.mainBundle
             pathForResource:@"MirsaLiveEdit" ofType:@"dylib"];
         NSData *payload = payloadPath.length ?
@@ -108,6 +131,7 @@ static BOOL RunDuo(void (^report)(DemoPhase))
                         @"injection failed"}];
             }
         }
+dockFinished: ;
     } else if (!attached) {
         injectionFailure = error ?: [NSError errorWithDomain:@"Demo"
             code:3 userInfo:@{NSLocalizedDescriptionKey:

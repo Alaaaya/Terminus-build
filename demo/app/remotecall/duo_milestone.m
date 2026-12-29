@@ -14683,6 +14683,346 @@ static BOOL RCDuoReadTaskSuspendState(uint64_t task,
     return YES;
 }
 
+/* ---- DockMotion: Core Animation on SpringBoard's dock view via RemoteCall ---- */
+
+static BOOL RCDuoDockMotionMessage(
+    RCDuoPACSigner *signer, uint64_t targetThread,
+    uint64_t targetOriginalOptions, mach_port_t exceptionPort,
+    RCDuoExceptionMessage *pending, BOOL *pendingActive,
+    uint64_t msgSend, uint64_t receiver, const char *selector,
+    NSUInteger argc, uint64_t a1, uint64_t a2, uint64_t *result,
+    krw_log_block_t logger, NSError **error, NSString *label) {
+    uint64_t out = 0;
+    BOOL ok = RCDuoRemoteMessage(signer, targetThread, targetOriginalOptions,
+        exceptionPort, pending, pendingActive, msgSend, receiver, selector,
+        argc, a1, a2, 0, 0, &out, logger, error);
+    RCLog(logger, @"RC DUO DOCK call=%@ sel=%s ok=%d ret=0x%016llx",
+          label, selector, ok, (unsigned long long)out);
+    if (ok && result) *result = out;
+    return ok;
+}
+
+/* BFS the view tree under the first window's rootViewController.view and
+ * return the first view whose class name contains "Dock". */
+static BOOL RCDuoDockFindView(
+    RCDuoPACSigner *signer, uint64_t targetThread,
+    uint64_t targetOriginalOptions, mach_port_t exceptionPort,
+    RCDuoExceptionMessage *pending, BOOL *pendingActive,
+    uint64_t msgSend, uint64_t targetProc, uint64_t rootView,
+    uint64_t *dockOut, krw_log_block_t logger, NSError **error) {
+    uint64_t objectGetClassFn = 0, classGetNameFn = 0;
+    if (!RCDuoResolveRemoteSymbol("object_getClass", &objectGetClassFn, error) ||
+        !RCDuoResolveRemoteSymbol("class_getName", &classGetNameFn, error))
+        return NO;
+
+    enum { kDockMaxViews = 256 };
+    uint64_t queue[kDockMaxViews];
+    unsigned head = 0, tail = 0, logged = 0;
+    queue[tail++] = rootView;
+
+    while (head < tail) {
+        uint64_t view = queue[head++];
+        uint64_t cls = 0, namePtr = 0, subviews = 0, count = 0;
+        if (!RCDuoCallRemote(signer, targetThread, targetOriginalOptions,
+                exceptionPort, pending, pendingActive, objectGetClassFn,
+                view, 0, 0, 0, &cls, logger, error, @"dock-getclass")) return NO;
+        if (!RCDuoCallRemote(signer, targetThread, targetOriginalOptions,
+                exceptionPort, pending, pendingActive, classGetNameFn,
+                cls, 0, 0, 0, &namePtr, logger, error, @"dock-getname")) return NO;
+        char nameBuf[64] = {0};
+        if (namePtr && RCDuoReadTargetMemoryViaAperture(targetProc,
+                namePtr, nameBuf, sizeof(nameBuf) - 1, logger, NULL)) {
+            if (logged < 32) {
+                RCLog(logger, @"RC DUO DOCK tree view=0x%016llx class=%s",
+                      (unsigned long long)view, nameBuf);
+                ++logged;
+            }
+            if (strstr(nameBuf, "Dock") != NULL) {
+                RCLog(logger, @"RC DUO DOCK found=0x%016llx class=%s",
+                      (unsigned long long)view, nameBuf);
+                *dockOut = view;
+                return YES;
+            }
+        }
+        if (!RCDuoDockMotionMessage(signer, targetThread, targetOriginalOptions,
+                exceptionPort, pending, pendingActive, msgSend, view,
+                "subviews", 0, 0, 0, &subviews, logger, error,
+                @"dock-subviews")) return NO;
+        if (!subviews) continue;
+        if (!RCDuoDockMotionMessage(signer, targetThread, targetOriginalOptions,
+                exceptionPort, pending, pendingActive, msgSend, subviews,
+                "count", 0, 0, 0, &count, logger, error, @"dock-count")) return NO;
+        for (uint64_t i = 0; i < count && tail < kDockMaxViews; ++i) {
+            uint64_t child = 0;
+            if (!RCDuoDockMotionMessage(signer, targetThread,
+                    targetOriginalOptions, exceptionPort, pending, pendingActive,
+                    msgSend, subviews, "objectAtIndex:", 1, i, 0, &child,
+                    logger, error, @"dock-child")) return NO;
+            if (child) queue[tail++] = child;
+        }
+    }
+    return NO;
+}
+
+static BOOL RCDuoDockMotionBody(
+    RCDuoPACSigner *signer, uint64_t targetThread,
+    uint64_t targetOriginalOptions, mach_port_t exceptionPort,
+    RCDuoExceptionMessage *pending, BOOL *pendingActive,
+    uint64_t targetProc, uint64_t msgSend, NSString *motion,
+    double duration, double amplitude, krw_log_block_t logger,
+    NSError **error) {
+    uint64_t mallocFn = 0, setjmpFn = 0, scratch = 0;
+    if (!RCDuoResolveRemoteSymbol("malloc", &mallocFn, error) ||
+        !RCDuoResolveRemoteSymbol("setjmp", &setjmpFn, error)) return NO;
+    if (!RCDuoCallRemote(signer, targetThread, targetOriginalOptions,
+            exceptionPort, pending, pendingActive, mallocFn, 0x400, 0, 0, 0,
+            &scratch, logger, error, @"dock-scratch")) return NO;
+    scratch &= kDuoUserVAMask;
+    if (!scratch) {
+        if (error) *error = RCError(411, @"dock scratch malloc returned null");
+        return NO;
+    }
+
+    /* literals at scratch + i*0x30:
+     * 0x000 transform.translation.y  0x030 {CGPoint=dd}
+     * 0x060 transform.scale          0x090 transform.rotation.z
+     * 0x0C0 easeInEaseOut
+     * CGPoint bytes: 0x200 (+i*0x10), from/to/duration strings: 0x240/0x260/0x280,
+     * "duration": 0x2C0, "repeatCount": 0x2E0 */
+    static const char *literals[] = {
+        "transform.translation.y", "{CGPoint=dd}", "transform.scale",
+        "transform.rotation.z", "easeInEaseOut"
+    };
+    for (size_t i = 0; i < sizeof(literals) / sizeof(literals[0]); ++i) {
+        if (!RCDuoRemoteSpill(signer, targetThread, targetOriginalOptions,
+                exceptionPort, pending, pendingActive, scratch + i * 0x30,
+                (const uint8_t *)literals[i], strlen(literals[i]) + 1,
+                setjmpFn, logger, error)) return NO;
+    }
+
+    uint64_t UIApplication = RCDuoClass(signer, "UIApplication");
+    uint64_t CABasicAnimation = RCDuoClass(signer, "CABasicAnimation");
+    uint64_t CAMediaTimingFunction = RCDuoClass(signer, "CAMediaTimingFunction");
+    uint64_t NSString = RCDuoClass(signer, "NSString");
+    uint64_t NSValueCls = RCDuoClass(signer, "NSValue");
+    uint64_t NSDecimalNumber = RCDuoClass(signer, "NSDecimalNumber");
+    uint64_t NSNumberCls = RCDuoClass(signer, "NSNumber");
+    uint64_t NSMutableArray = RCDuoClass(signer, "NSMutableArray");
+    uint64_t CAKeyframeAnimation = RCDuoClass(signer, "CAKeyframeAnimation");
+    if (!UIApplication || !CABasicAnimation || !CAMediaTimingFunction ||
+        !NSString || !NSValueCls || !NSDecimalNumber || !NSNumberCls ||
+        !NSMutableArray || !CAKeyframeAnimation) {
+        if (error) *error = RCError(412, @"dock class translation failed");
+        return NO;
+    }
+
+    uint64_t app = 0, windows = 0, win = 0, rootVC = 0, rootView = 0;
+    if (!RCDuoDockMotionMessage(signer, targetThread, targetOriginalOptions,
+            exceptionPort, pending, pendingActive, msgSend, UIApplication,
+            "sharedApplication", 0, 0, 0, &app, logger, error, @"dock-app")) return NO;
+    if (!RCDuoDockMotionMessage(signer, targetThread, targetOriginalOptions,
+            exceptionPort, pending, pendingActive, msgSend, app, "windows",
+            0, 0, 0, &windows, logger, error, @"dock-windows")) return NO;
+    if (!RCDuoDockMotionMessage(signer, targetThread, targetOriginalOptions,
+            exceptionPort, pending, pendingActive, msgSend, windows,
+            "firstObject", 0, 0, 0, &win, logger, error, @"dock-window")) return NO;
+    if (!RCDuoDockMotionMessage(signer, targetThread, targetOriginalOptions,
+            exceptionPort, pending, pendingActive, msgSend, win,
+            "rootViewController", 0, 0, 0, &rootVC, logger, error,
+            @"dock-rootvc")) return NO;
+    if (!RCDuoDockMotionMessage(signer, targetThread, targetOriginalOptions,
+            exceptionPort, pending, pendingActive, msgSend, rootVC, "view",
+            0, 0, 0, &rootView, logger, error, @"dock-rootview")) return NO;
+
+    uint64_t dock = 0;
+    if (!RCDuoDockFindView(signer, targetThread, targetOriginalOptions,
+            exceptionPort, pending, pendingActive, msgSend, targetProc,
+            rootView, &dock, logger, error)) {
+        if (error) *error = RCError(410, @"dock view not found in SpringBoard");
+        return NO;
+    }
+
+    uint64_t layer = 0;
+    if (!RCDuoDockMotionMessage(signer, targetThread, targetOriginalOptions,
+            exceptionPort, pending, pendingActive, msgSend, dock, "layer",
+            0, 0, 0, &layer, logger, error, @"dock-layer")) return NO;
+
+#define DOCK_STR(off, out) \
+    RCDuoDockMotionMessage(signer, targetThread, targetOriginalOptions, \
+        exceptionPort, pending, pendingActive, msgSend, NSString, \
+        "stringWithUTF8String:", 1, scratch + (off), 0, &(out), \
+        logger, error, @"dock-string")
+
+    BOOL isPulse = [motion isEqualToString:@"pulse"];
+    BOOL isWobble = [motion isEqualToString:@"wobble"];
+    uint64_t kpStr = 0, tfStr = 0, encStr = 0;
+    if (!DOCK_STR(isPulse ? 0x60 : (isWobble ? 0x90 : 0x00), kpStr)) return NO;
+    if (!DOCK_STR(0x30, encStr)) return NO;
+    if (!DOCK_STR(0xC0, tfStr)) return NO;
+
+    uint64_t anim = 0, dummy = 0;
+    if (!isPulse && !isWobble) {
+        if (!RCDuoDockMotionMessage(signer, targetThread, targetOriginalOptions,
+                exceptionPort, pending, pendingActive, msgSend,
+                CAKeyframeAnimation, "animationWithKeyPath:", 1, kpStr, 0,
+                &anim, logger, error, @"dock-anim-bob")) return NO;
+        double pts[3][2] = { {0.0, 0.0}, {0.0, amplitude}, {0.0, 0.0} };
+        uint64_t vals[3] = {0};
+        for (int i = 0; i < 3; ++i) {
+            if (!RCDuoRemoteSpill(signer, targetThread, targetOriginalOptions,
+                    exceptionPort, pending, pendingActive,
+                    scratch + 0x200 + (uint64_t)i * 0x10,
+                    (const uint8_t *)pts[i], 16, setjmpFn, logger, error))
+                return NO;
+            if (!RCDuoDockMotionMessage(signer, targetThread,
+                    targetOriginalOptions, exceptionPort, pending,
+                    pendingActive, msgSend, NSValueCls,
+                    "valueWithBytes:objCType:", 2,
+                    scratch + 0x200 + (uint64_t)i * 0x10, encStr, &vals[i],
+                    logger, error, @"dock-cgval")) return NO;
+        }
+        uint64_t arr = 0;
+        if (!RCDuoDockMotionMessage(signer, targetThread, targetOriginalOptions,
+                exceptionPort, pending, pendingActive, msgSend, NSMutableArray,
+                "array", 0, 0, 0, &arr, logger, error, @"dock-arr")) return NO;
+        for (int i = 0; i < 3; ++i) {
+            if (!RCDuoDockMotionMessage(signer, targetThread,
+                    targetOriginalOptions, exceptionPort, pending, pendingActive,
+                    msgSend, arr, "addObject:", 1, vals[i], 0, &dummy,
+                    logger, error, @"dock-arr-add")) return NO;
+        }
+        if (!RCDuoDockMotionMessage(signer, targetThread, targetOriginalOptions,
+                exceptionPort, pending, pendingActive, msgSend, anim,
+                "setValues:", 1, arr, 0, &dummy, logger, error,
+                @"dock-set-values")) return NO;
+    } else {
+        if (!RCDuoDockMotionMessage(signer, targetThread, targetOriginalOptions,
+                exceptionPort, pending, pendingActive, msgSend, CABasicAnimation,
+                "animationWithKeyPath:", 1, kpStr, 0, &anim, logger, error,
+                isPulse ? @"dock-anim-pulse" : @"dock-anim-wobble")) return NO;
+        char fromStr[32], toStr[32];
+        if (isPulse) {
+            snprintf(fromStr, sizeof(fromStr), "1.0");
+            snprintf(toStr, sizeof(toStr), "%.4f", 1.0 + amplitude / 100.0);
+        } else {
+            snprintf(fromStr, sizeof(fromStr), "%.4f", -amplitude / 100.0);
+            snprintf(toStr, sizeof(toStr), "%.4f", amplitude / 100.0);
+        }
+        if (!RCDuoRemoteSpill(signer, targetThread, targetOriginalOptions,
+                exceptionPort, pending, pendingActive, scratch + 0x240,
+                (const uint8_t *)fromStr, strlen(fromStr) + 1, setjmpFn,
+                logger, error)) return NO;
+        if (!RCDuoRemoteSpill(signer, targetThread, targetOriginalOptions,
+                exceptionPort, pending, pendingActive, scratch + 0x260,
+                (const uint8_t *)toStr, strlen(toStr) + 1, setjmpFn, logger,
+                error)) return NO;
+        uint64_t fromStrObj = 0, toStrObj = 0, fromNum = 0, toNum = 0;
+        if (!DOCK_STR(0x240, fromStrObj)) return NO;
+        if (!DOCK_STR(0x260, toStrObj)) return NO;
+        if (!RCDuoDockMotionMessage(signer, targetThread, targetOriginalOptions,
+                exceptionPort, pending, pendingActive, msgSend,
+                NSDecimalNumber, "decimalNumberWithString:", 1, fromStrObj, 0,
+                &fromNum, logger, error, @"dock-from-num")) return NO;
+        if (!RCDuoDockMotionMessage(signer, targetThread, targetOriginalOptions,
+                exceptionPort, pending, pendingActive, msgSend,
+                NSDecimalNumber, "decimalNumberWithString:", 1, toStrObj, 0,
+                &toNum, logger, error, @"dock-to-num")) return NO;
+        if (!RCDuoDockMotionMessage(signer, targetThread, targetOriginalOptions,
+                exceptionPort, pending, pendingActive, msgSend, anim,
+                "setFromValue:", 1, fromNum, 0, &dummy, logger, error,
+                @"dock-set-from")) return NO;
+        if (!RCDuoDockMotionMessage(signer, targetThread, targetOriginalOptions,
+                exceptionPort, pending, pendingActive, msgSend, anim,
+                "setToValue:", 1, toNum, 0, &dummy, logger, error,
+                @"dock-set-to")) return NO;
+        if (!RCDuoDockMotionMessage(signer, targetThread, targetOriginalOptions,
+                exceptionPort, pending, pendingActive, msgSend, anim,
+                "setAutoreverses:", 1, 1, 0, &dummy, logger, error,
+                @"dock-set-rev")) return NO;
+    }
+
+    char durStr[32];
+    snprintf(durStr, sizeof(durStr), "%.3f", duration);
+    if (!RCDuoRemoteSpill(signer, targetThread, targetOriginalOptions,
+            exceptionPort, pending, pendingActive, scratch + 0x280,
+            (const uint8_t *)durStr, strlen(durStr) + 1, setjmpFn, logger,
+            error)) return NO;
+    if (!RCDuoRemoteSpill(signer, targetThread, targetOriginalOptions,
+            exceptionPort, pending, pendingActive, scratch + 0x2C0,
+            (const uint8_t *)"duration", 9, setjmpFn, logger, error)) return NO;
+    if (!RCDuoRemoteSpill(signer, targetThread, targetOriginalOptions,
+            exceptionPort, pending, pendingActive, scratch + 0x2E0,
+            (const uint8_t *)"repeatCount", 12, setjmpFn, logger, error)) return NO;
+
+    uint64_t durStrObj = 0, durNum = 0, keyDur = 0, keyRep = 0, repNum = 0;
+    if (!DOCK_STR(0x280, durStrObj)) return NO;
+    if (!DOCK_STR(0x2C0, keyDur)) return NO;
+    if (!DOCK_STR(0x2E0, keyRep)) return NO;
+    if (!RCDuoDockMotionMessage(signer, targetThread, targetOriginalOptions,
+            exceptionPort, pending, pendingActive, msgSend,
+            NSDecimalNumber, "decimalNumberWithString:", 1, durStrObj, 0,
+            &durNum, logger, error, @"dock-dur-num")) return NO;
+    if (!RCDuoDockMotionMessage(signer, targetThread, targetOriginalOptions,
+            exceptionPort, pending, pendingActive, msgSend, anim,
+            "setValue:forKey:", 2, durNum, keyDur, &dummy, logger, error,
+            @"dock-set-duration")) return NO;
+    if (!RCDuoDockMotionMessage(signer, targetThread, targetOriginalOptions,
+            exceptionPort, pending, pendingActive, msgSend, NSNumberCls,
+            "numberWithInteger:", 1, 1000000, 0, &repNum, logger, error,
+            @"dock-rep-num")) return NO;
+    if (!RCDuoDockMotionMessage(signer, targetThread, targetOriginalOptions,
+            exceptionPort, pending, pendingActive, msgSend, anim,
+            "setValue:forKey:", 2, repNum, keyRep, &dummy, logger, error,
+            @"dock-set-repeat")) return NO;
+
+    uint64_t tf = 0;
+    if (!RCDuoDockMotionMessage(signer, targetThread, targetOriginalOptions,
+            exceptionPort, pending, pendingActive, msgSend,
+            CAMediaTimingFunction, "functionWithName:", 1, tfStr, 0, &tf,
+            logger, error, @"dock-tf")) return NO;
+    if (!RCDuoDockMotionMessage(signer, targetThread, targetOriginalOptions,
+            exceptionPort, pending, pendingActive, msgSend, anim,
+            "setTimingFunction:", 1, tf, 0, &dummy, logger, error,
+            @"dock-set-tf")) return NO;
+
+    if (!RCDuoDockMotionMessage(signer, targetThread, targetOriginalOptions,
+            exceptionPort, pending, pendingActive, msgSend, layer,
+            "addAnimation:forKey:", 2, anim, keyDur, &dummy, logger, error,
+            @"dock-add-anim")) return NO;
+
+#undef DOCK_STR
+
+    RCLog(logger,
+        @"RC DUO DOCK motion=%@ duration=%.2f amp=%.2f dock=0x%016llx done=1",
+        motion, duration, amplitude, (unsigned long long)dock);
+    return YES;
+}
+
+BOOL krw_duo_dock_motion(NSString *motion, double duration, double amplitude,
+                         krw_log_block_t logger, NSError **error) {
+    if (!krw_duo_remotecall_milestone_is_supported() || !krw_is_ready() ||
+        !gRCDuoWorkerIO || gRCDuoWorkerIO->fd < 0) {
+        if (error) *error = RCError(400, @"RemoteCall prerequisites not ready");
+        return NO;
+    }
+    NSString *heldMotion = [motion copy];
+    RCDuoRemoteBody body = ^BOOL(
+        RCDuoPACSigner *signer, uint64_t targetThread,
+        uint64_t targetOriginalOptions, mach_port_t exceptionPort,
+        RCDuoExceptionMessage *pending, BOOL *pendingActive,
+        uint64_t targetProc, pid_t targetPID, krw_log_block_t bodyLogger,
+        NSError **bodyError) {
+        uint64_t msgSend = 0;
+        if (!RCDuoResolveRemoteSymbol("objc_msgSend", &msgSend, bodyError) ||
+            !msgSend) return NO;
+        return RCDuoDockMotionBody(signer, targetThread, targetOriginalOptions,
+            exceptionPort, pending, pendingActive, targetProc, msgSend,
+            heldMotion, duration, amplitude, bodyLogger, bodyError);
+    };
+    return RCRunDuoRemoteCall(NO, @"SpringBoard", -1, body, nil, NULL, logger,
+                              error);
+}
+
 BOOL krw_duo_inject_dylib(const char *targetName, NSData *payload,
                           krw_log_block_t logger, NSError **error) {
     if (!payload || payload.length == 0) {

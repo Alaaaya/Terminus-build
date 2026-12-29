@@ -17,6 +17,10 @@ struct ContentView: View {
 
     @State private var phase: Phase = .idle
     @State private var failureDetail = ""
+    @AppStorage("runMode") private var runMode: String = "inject"
+    @AppStorage("dockMotionType") private var dockMotionType: String = "bob"
+    @AppStorage("dockDuration") private var dockDuration: Double = 0.9
+    @AppStorage("dockAmplitude") private var dockAmplitude: Double = 8.0
     private static var keepAlivePlayer: AVAudioPlayer?
     private static var keepAliveObservers: [NSObjectProtocol] = []
 
@@ -135,6 +139,29 @@ struct ContentView: View {
     var body: some View {
         VStack {
             Spacer()
+            Picker("Mode", selection: $runMode) {
+                Text("Inject (TikTok overlay)").tag("inject")
+                Text("Dock Motion (SpringBoard)").tag("dock")
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal)
+            if runMode == "dock" {
+                Picker("Dock motion", selection: $dockMotionType) {
+                    Text("Bob (up/down)").tag("bob")
+                    Text("Pulse (scale)").tag("pulse")
+                    Text("Wobble (rotate)").tag("wobble")
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal)
+                Slider(value: $dockDuration, in: 0.4...2.0) {
+                    Text("Duration \(dockDuration, specifier: "%.1f")s")
+                }
+                .padding(.horizontal)
+                Slider(value: $dockAmplitude, in: 1...14) {
+                    Text("Amplitude \(dockAmplitude, specifier: "%.0f")")
+                }
+                .padding(.horizontal)
+            }
             Button(action: run) {
                 Text(title)
                     .foregroundColor(isBlue ? .blue : .primary)
