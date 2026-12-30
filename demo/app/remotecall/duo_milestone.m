@@ -15091,8 +15091,12 @@ static void RCReadSptmDeviceTree(krw_log_block_t logger) {
     const char *keys[] = {"verify-gmmu-tlbis-at-sync", "model", "target-type",
                           "boot-args"};
     for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
-        CFTypeRef prop = IORegistryEntryCreateCFProperty(
-            dt, CFSTR(keys[i]), kCFAllocatorDefault, 0);
+        CFStringRef key = CFStringCreateWithCString(kCFAllocatorDefault,
+                                                    keys[i],
+                                                    kCFStringEncodingUTF8);
+        CFTypeRef prop = key ? IORegistryEntryCreateCFProperty(
+            dt, key, kCFAllocatorDefault, 0) : NULL;
+        if (key) CFRelease(key);
         if (!prop) {
             RCLog(logger, @"RC DUO SPTM_DT %s absent", keys[i]);
             continue;
