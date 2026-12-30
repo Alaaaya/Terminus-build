@@ -4,6 +4,7 @@
 
 #import <arpa/inet.h>
 #import <dlfcn.h>
+#import <IOKit/IOKitLib.h>
 #import <errno.h>
 #import <fcntl.h>
 #import <stdio.h>
@@ -15021,6 +15022,167 @@ BOOL krw_duo_dock_motion(NSString *motion, double duration, double amplitude,
     };
     return RCRunDuoRemoteCall(NO, "SpringBoard", -1, body, nil, NULL, logger,
                               error);
+}
+
+static BOOL RCReadSptmMaybeSlid(const char *name, uint64_t address,
+                                uint64_t slide, BOOL trySlidFirst,
+                                uint64_t *out, krw_log_block_t logger) {
+    uint64_t candidates[2];
+    int n = 0;
+    if (trySlidFirst) {
+        candidates[n++] = address + slide;
+        candidates[n++] = address;
+    } else {
+        candidates[n++] = address;
+        candidates[n++] = address + slide;
+    }
+    for (int i = 0; i < n; i++) {
+        uint64_t v = 0;
+        NSError *e = nil;
+        if (RCRead64(candidates[i], &v, &e, @"sptm")) {
+            RCLog(logger, @"RC DUO SPTM_RD %s addr=0x%016llx value=0x%016llx",
+                  name, (unsigned long long)candidates[i],
+                  (unsigned long long)v);
+            if (out) *out = v;
+            return YES;
+        }
+        RCLog(logger, @"RC DUO SPTM_RD %s addr=0x%016llx FAIL error=%@",
+              name, (unsigned long long)candidates[i],
+              e.localizedDescription ?: @"read failed");
+    }
+    return NO;
+}
+
+static void RCReadSptmWord(const char *name, uint64_t address,
+                           krw_log_block_t logger) {
+    uint64_t v = 0;
+    NSError *e = nil;
+    if (RCRead64(address, &v, &e, @"sptm")) {
+        RCLog(logger, @"RC DUO SPTM_RD %s addr=0x%016llx value=0x%016llx",
+              name, (unsigned long long)address, (unsigned long long)v);
+    } else {
+        RCLog(logger, @"RC DUO SPTM_RD %s addr=0x%016llx FAIL error=%@",
+              name, (unsigned long long)address,
+              e.localizedDescription ?: @"read failed");
+    }
+}
+
+static void RCReadSptmByte(const char *name, uint64_t address,
+                           krw_log_block_t logger) {
+    uint8_t b = 0;
+    NSError *e = nil;
+    if (RCRead(address, &b, sizeof(b), &e, @"sptm")) {
+        RCLog(logger, @"RC DUO SPTM_RD %s addr=0x%016llx value=0x%02x",
+              name, (unsigned long long)address, (unsigned int)b);
+    } else {
+        RCLog(logger, @"RC DUO SPTM_RD %s addr=0x%016llx FAIL error=%@",
+              name, (unsigned long long)address,
+              e.localizedDescription ?: @"read failed");
+    }
+}
+
+static void RCReadSptmDeviceTree(krw_log_block_t logger) {
+    io_registry_entry_t dt = IORegistryEntryFromPath(kIOMainPortDefault,
+                                                     "IODeviceTree:/");
+    if (!dt) {
+        RCLog(logger, @"RC DUO SPTM_DT root unavailable");
+        return;
+    }
+    const char *keys[] = {"verify-gmmu-tlbis-at-sync", "model", "target-type",
+                          "boot-args"};
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        CFTypeRef prop = IORegistryEntryCreateCFProperty(
+            dt, CFSTR(keys[i]), kCFAllocatorDefault, 0);
+        if (!prop) {
+            RCLog(logger, @"RC DUO SPTM_DT %s absent", keys[i]);
+            continue;
+        }
+        if (CFGetTypeID(prop) == CFDataGetTypeID()) {
+            CFDataRef data = (CFDataRef)prop;
+            const uint8_t *bytes = CFDataGetBytePtr(data);
+            CFIndex len = CFDataGetLength(data);
+            unsigned long long v = 0;
+            for (CFIndex k = 0; k < len && k < 8; k++)
+                v = (v << 8) | bytes[k];
+            RCLog(logger, @"RC DUO SPTM_DT %s bytes=%ld beval=0x%llx",
+                  keys[i], (long)len, v);
+        } else if (CFGetTypeID(prop) == CFStringGetTypeID()) {
+            char buf[256];
+            if (CFStringGetCString((CFStringRef)prop, buf, sizeof(buf),
+                                   kCFStringEncodingUTF8)) {
+                RCLog(logger, @"RC DUO SPTM_DT %s string=%s", keys[i], buf);
+            }
+        } else {
+            RCLog(logger, @"RC DUO SPTM_DT %s type=%lu", keys[i],
+                  (unsigned long)CFGetTypeID(prop));
+        }
+        CFRelease(prop);
+    }
+    io_iterator_t it = 0;
+    int dartCount = 0;
+    if (IORegistryEntryCreateIterator(dt, kIOServicePlane,
+            kIORegistryIterateRecursively, &it) == KERN_SUCCESS && it) {
+        io_object_t e = 0;
+        int nodes = 0;
+        while ((e = IOIteratorNext(it))) {
+            io_name_t nm;
+            if (IORegistryEntryGetName(e, nm) == KERN_SUCCESS) {
+                if (strstr(nm, "dart") || strstr(nm, "DART")) {
+                    dartCount++;
+                    if (dartCount <= 8)
+                        RCLog(logger, @"RC DUO SPTM_DT dart node=%s", nm);
+                }
+            }
+            IOObjectRelease(e);
+            if (++nodes >= 4000) break;
+        }
+        IOObjectRelease(it);
+    }
+    RCLog(logger, @"RC DUO SPTM_DT dart_count=%d", dartCount);
+    IOObjectRelease(dt);
+}
+
+BOOL krw_duo_sptm_read(krw_log_block_t logger, NSError **error) {
+    if (!krw_is_ready()) {
+        if (error) *error = RCError(401, @"kernel read not ready");
+        return NO;
+    }
+    KRWInfo info = krw_info();
+    uint64_t slide = info.kernelSlide;
+    RCLog(logger, @"RC DUO SPTM_BEGIN slide=0x%016llx base=0x%016llx",
+          (unsigned long long)slide, (unsigned long long)info.kernelBase);
+
+    uint64_t H = 0, stateObject = 0;
+    BOOL hasH = RCReadSptmMaybeSlid("H_global", 0xfffffff0270921B8ULL,
+                                    slide, YES, &H, logger);
+    BOOL hasState = RCReadSptmMaybeSlid("state_object", 0xfffffc000006C1F0ULL,
+                                        slide, NO, &stateObject, logger);
+    RCLog(logger, @"RC DUO SPTM_CMP H=0x%016llx state=0x%016llx equal=%d",
+          (unsigned long long)H, (unsigned long long)stateObject,
+          hasH && hasState && H == stateObject);
+
+    if (hasH && H) {
+        RCReadSptmWord("H+0x60_ttbat_lock", H + 0x60, logger);
+        RCReadSptmWord("H+0x78_slot_array", H + 0x78, logger);
+        RCReadSptmWord("H+0x80_enabled_flags", H + 0x80, logger);
+        RCReadSptmWord("H+0x138_slot_ctx", H + 0x138, logger);
+        RCReadSptmWord("H+0x638_gate", H + 0x638, logger);
+        RCReadSptmWord("H+0x648_gate27_2", H + 0x648, logger);
+        uint64_t slotCtx = 0;
+        NSError *slotErr = nil;
+        if (RCRead64(H + 0x138, &slotCtx, &slotErr, @"sptm") && slotCtx)
+            RCReadSptmWord("slotCtx+0x18_context_id", slotCtx + 0x18, logger);
+    }
+    if (hasState && stateObject) {
+        RCReadSptmWord("state+0x10_dekker_lock", stateObject + 0x10, logger);
+        RCReadSptmByte("state+0x11_flag", stateObject + 0x11, logger);
+        RCReadSptmByte("state+0x14_flag", stateObject + 0x14, logger);
+        RCReadSptmWord("state+0x638_flag", stateObject + 0x638, logger);
+        RCReadSptmWord("state+0x640_flag", stateObject + 0x640, logger);
+    }
+    RCReadSptmDeviceTree(logger);
+    RCLog(logger, @"RC DUO SPTM_DONE hasH=%d hasState=%d", hasH, hasState);
+    return hasH || hasState;
 }
 
 BOOL krw_duo_inject_dylib(const char *targetName, NSData *payload,

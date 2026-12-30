@@ -186,6 +186,10 @@ FOUNDATION_EXPORT BOOL krw_duo_escape_sandbox(
     krw_log_block_t _Nullable logger, NSError **error);
 
 /// Animates SpringBoard's dock view (Core Animation via RemoteCall).
+/// Read-only SPTM/UAT + DeviceTree report through kernel R/W (no writes).
+FOUNDATION_EXPORT BOOL krw_duo_sptm_read(
+    krw_log_block_t _Nullable logger, NSError **error);
+
 FOUNDATION_EXPORT BOOL krw_duo_dock_motion(
     NSString *motion, double duration, double amplitude,
     krw_log_block_t _Nullable logger, NSError **error);

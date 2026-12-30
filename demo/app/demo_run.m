@@ -79,6 +79,17 @@ static BOOL RunDuo(void (^report)(DemoPhase))
         NSData *payload = nil;
         NSString *runMode = [[NSUserDefaults standardUserDefaults]
             stringForKey:@"runMode"] ?: @"inject";
+        if ([runMode isEqualToString:@"read"]) {
+            NSError *readError = nil;
+            BOOL readOK = krw_duo_sptm_read(
+                ^(NSString *line) { DemoLogLine(line); }, &readError);
+            DemoLogLine([NSString stringWithFormat:
+                @"SptmRead pass=%d error=%@",
+                readOK, readError.localizedDescription ?: @"none"]);
+            injectionPassed = readOK;
+            if (!readOK) injectionFailure = readError;
+            goto dockFinished;
+        }
         if ([runMode isEqualToString:@"dock"]) {
             NSString *dockMotion = [[NSUserDefaults standardUserDefaults]
                 stringForKey:@"dockMotionType"] ?: @"bob";

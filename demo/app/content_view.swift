@@ -142,6 +142,7 @@ struct ContentView: View {
             Picker("Mode", selection: $runMode) {
                 Text("Inject (TikTok overlay)").tag("inject")
                 Text("Dock Motion (SpringBoard)").tag("dock")
+                Text("SPTM Read").tag("read")
             }
             .pickerStyle(.segmented)
             .padding(.horizontal)
