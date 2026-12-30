@@ -15146,6 +15146,57 @@ static void RCReadSptmDeviceTree(krw_log_block_t logger) {
     IOObjectRelease(dt);
 }
 
+
+static void RCScanSptmPointerCandidates(krw_log_block_t logger, KRWInfo info) {
+    const uint64_t start = info.kernelBase;
+    const uint64_t len = 0x02000000ULL; /* bounded 32 MB of kernel image */
+    const size_t chunk = 0x40000;       /* 256 KB */
+    uint8_t *buf = malloc(chunk);
+    if (!buf) return;
+    unsigned long long found = 0, printed = 0, profiled = 0;
+    RCLog(logger, @"RC DUO SPTM_SCAN begin range=0x%016llx-0x%016llx",
+          (unsigned long long)start, (unsigned long long)(start + len));
+    for (uint64_t off = 0; off < len; off += chunk) {
+        size_t n = (len - off < chunk) ? (size_t)(len - off) : chunk;
+        int st = krw_kreadbuf(start + off, buf, n);
+        if (st != KRWStatusOK) {
+            RCLog(logger, @"RC DUO SPTM_SCAN chunk_fail at=0x%016llx status=%d",
+                  (unsigned long long)(start + off), st);
+            continue;
+        }
+        for (size_t i = 0; i + 8 <= n; i += 8) {
+            uint64_t v = 0;
+            memcpy(&v, buf + i, sizeof(v));
+            if (v < 0xfffffff027000000ULL || v >= 0xfffffff028000000ULL)
+                continue;
+            found++;
+            if (printed < 24) {
+                printed++;
+                RCLog(logger, @"RC DUO SPTM_CAND slot=0x%016llx value=0x%016llx",
+                      (unsigned long long)(start + off + i),
+                      (unsigned long long)v);
+            }
+            if (profiled < 3) {
+                profiled++;
+                uint64_t f60 = 0, f78 = 0, f638 = 0;
+                NSError *ce = nil;
+                BOOL ok60 = RCRead64(v + 0x60, &f60, &ce, @"cand");
+                BOOL ok78 = RCRead64(v + 0x78, &f78, &ce, @"cand");
+                BOOL ok638 = RCRead64(v + 0x638, &f638, &ce, @"cand");
+                BOOL canon78 = ok78 && (f78 >> 48) == 0xFFFF;
+                RCLog(logger, @"RC DUO SPTM_HCAND ptr=0x%016llx f60=0x%016llx(ok=%d) f78=0x%016llx(ok=%d canon=%d) f638=0x%016llx(ok=%d) lookslike=%d",
+                      (unsigned long long)v, (unsigned long long)f60, ok60,
+                      (unsigned long long)f78, ok78, canon78,
+                      (unsigned long long)f638, ok638,
+                      (ok60 && f60 && canon78 && ok638));
+            }
+        }
+    }
+    free(buf);
+    RCLog(logger, @"RC DUO SPTM_SCAN done found=%llu printed=%llu profiled=%llu",
+          found, printed, profiled);
+}
+
 BOOL krw_duo_sptm_read(krw_log_block_t logger, NSError **error) {
     if (!krw_is_ready()) {
         if (error) *error = RCError(401, @"kernel read not ready");
@@ -15171,6 +15222,18 @@ BOOL krw_duo_sptm_read(krw_log_block_t logger, NSError **error) {
     BOOL hCanonical = hasH && H != 0 && (H >> 48) == 0xFFFF;
     RCLog(logger, @"RC DUO SPTM_HCANON value=0x%016llx canonical=%d",
           (unsigned long long)H, hCanonical);
+    BOOL tryUnslid = [[NSUserDefaults standardUserDefaults] boolForKey:@"sptmUnslid"];
+    if (!hCanonical && tryUnslid) {
+        uint64_t H0 = 0;
+        NSError *e0 = nil;
+        BOOL ok0 = RCRead64(0xfffffff0270921B8ULL, &H0, &e0, @"sptm");
+        RCLog(logger, @"RC DUO SPTM_RD H_global_unslid addr=0xfffffff0270921b8 ok=%d value=0x%016llx error=%@",
+              ok0, (unsigned long long)H0, e0.localizedDescription ?: @"none");
+        if (ok0 && H0 && (H0 >> 48) == 0xFFFF) {
+            hasH = YES; hCanonical = YES; H = H0;
+        }
+    }
+    RCScanSptmPointerCandidates(logger, info);
     RCLog(logger, @"RC DUO SPTM_NOTE state_object@0xfffffc000006C1F0 skipped: AGX firmware VA space, previous read hung here");
 
     if (hCanonical) {

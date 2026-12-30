@@ -21,6 +21,7 @@ struct ContentView: View {
     @AppStorage("dockMotionType") private var dockMotionType: String = "bob"
     @AppStorage("dockDuration") private var dockDuration: Double = 0.9
     @AppStorage("dockAmplitude") private var dockAmplitude: Double = 8.0
+    @AppStorage("sptmUnslid") private var sptmUnslid = false
     private static var keepAlivePlayer: AVAudioPlayer?
     private static var keepAliveObservers: [NSObjectProtocol] = []
 
@@ -162,6 +163,10 @@ struct ContentView: View {
                     Text("Amplitude \(dockAmplitude, specifier: "%.0f")")
                 }
                 .padding(.horizontal)
+            }
+            if runMode == "read" {
+                Toggle("Also try un-slid H read (may hang)", isOn: $sptmUnslid)
+                    .padding(.horizontal)
             }
             Button(action: run) {
                 Text(title)
